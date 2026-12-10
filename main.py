@@ -5,6 +5,7 @@ import json
 import csv
 import io
 import time
+import threading
 from datetime import datetime
 from fastapi import FastAPI, Depends, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
@@ -53,31 +54,33 @@ else:
     DB_PATH = os.path.join(BASE_DIR, "conversations.db")
 
 # ── Users ─────────────────────────────────────────────────
-USERS = {
-    "rob": os.getenv("UI_PASSWORD", "fuse2026"),
-    "bryan": os.getenv("UI_PASSWORD", "fuse2026"),
-    "shimei": os.getenv("UI_PASSWORD", "fuse2026"),
-    "haowen": os.getenv("UI_PASSWORD", "fuse2026"),
-    "sarvin": os.getenv("UI_PASSWORD", "fuse2026"),
-}
-
+# Passwords come from environment variables (Render → Environment):
+#   PASSWORD_<NAME>  optional personal password, e.g. PASSWORD_ROB
+#   UI_PASSWORD      shared fallback for users without a personal password
+#   ADMIN_PASSWORD   password for the admin user. Until it is set, the admin
+#                    user can still chat with the shared password, but /admin,
+#                    /logs, /evaluate and /debug/db stay locked.
+USERNAMES = ["rob", "bryan", "shimei", "haowen", "sarvin"]
 ADMIN_USER = "sarvin"
+SHARED_PASSWORD = os.getenv("UI_PASSWORD", "fuse2026")
+ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD")
+
+def password_for(username):
+    if username == ADMIN_USER and ADMIN_PASSWORD:
+        return ADMIN_PASSWORD
+    return os.getenv(f"PASSWORD_{username.upper()}") or SHARED_PASSWORD
 
 security = HTTPBasic()
 
 def verify_password(credentials: HTTPBasicCredentials = Depends(security)):
     username = credentials.username.lower()
-    if username not in USERS:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Incorrect credentials",
-            headers={"WWW-Authenticate": "Basic"},
-        )
+    known = username in USERNAMES
+    expected = password_for(username) if known else SHARED_PASSWORD
     correct_password = secrets.compare_digest(
         credentials.password.encode("utf8"),
-        USERS[username].encode("utf8")
+        expected.encode("utf8")
     )
-    if not correct_password:
+    if not (known and correct_password):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Incorrect credentials",
@@ -88,6 +91,11 @@ def verify_password(credentials: HTTPBasicCredentials = Depends(security)):
 def require_admin(username: str = Depends(verify_password)):
     if username != ADMIN_USER:
         raise HTTPException(status_code=403, detail="Access denied")
+    if not ADMIN_PASSWORD:
+        raise HTTPException(
+            status_code=403,
+            detail="Admin access is locked until the ADMIN_PASSWORD environment variable is set",
+        )
     return username
 
 # ── SQLite setup ──────────────────────────────────────────
@@ -268,6 +276,13 @@ def embed_query(text):
     )
     return response.data[0].embedding
 
+# ── Folder scoping ────────────────────────────────────────
+def in_folder(path, folder):
+    """True if `path` is `folder` itself or sits anywhere underneath it."""
+    path = (path or "").strip("/")
+    folder = (folder or "").strip("/")
+    return path == folder or path.startswith(folder + "/")
+
 # ── Search Qdrant ─────────────────────────────────────────
 def search(query_text, folder_path=None, selected_file=None):
     query_vector = embed_query(query_text)
@@ -286,14 +301,19 @@ def search(query_text, folder_path=None, selected_file=None):
 
     search_filter = Filter(must=must_conditions) if must_conditions else None
 
+    # The folder_path index is a word index, so the Qdrant filter matches any
+    # folder containing the same words. Fetch extra candidates, then keep only
+    # chunks that are really inside the selected folder.
     results = qdrant.query_points(
         collection_name=COLLECTION_NAME,
         query=query_vector,
-        limit=TOP_K,
+        limit=TOP_K * 4 if folder_path else TOP_K,
         query_filter=search_filter,
         with_payload=True
     ).points
-    return results
+    if folder_path:
+        results = [r for r in results if in_folder(r.payload.get("folder_path"), folder_path)]
+    return results[:TOP_K]
 
 # ── Detect overview question ──────────────────────────────
 def is_overview_question(question):
@@ -325,6 +345,10 @@ def fetch_all_file_chunks(filename, folder_path=None):
         limit=200,
         with_payload=True
     )
+    if folder_path:
+        results = [r for r in results if in_folder(r.payload.get("folder_path"), folder_path)]
+    # Put the chunks back in document order.
+    results.sort(key=lambda r: r.payload.get("chunk_index") or 0)
     return results
 
 # ── Detect intent ─────────────────────────────────────────
@@ -359,6 +383,11 @@ def rewrite_query(question, history):
 def generate_answer(query_text, folder_path=None, selected_file=None, history=None):
     if history is None:
         history = []
+
+    # The UI sends the question being asked as the last history item too. Drop
+    # it so the query rewriter and the model don't see the same question twice.
+    if history and history[-1].role == "user" and history[-1].content.strip() in query_text:
+        history = history[:-1]
 
     search_query = query_text
 
@@ -502,7 +531,7 @@ def logout():
 
 @app.get("/me")
 def get_me(username: str = Depends(verify_password)):
-    return {"username": username, "is_admin": username == ADMIN_USER}
+    return {"username": username, "is_admin": username == ADMIN_USER and bool(ADMIN_PASSWORD)}
 
 @app.get("/ui")
 def serve_ui(username: str = Depends(verify_password)):
@@ -536,45 +565,53 @@ def debug_db(username: str = Depends(require_admin)):
         info["read_error"] = repr(e)
     return info
 
+# ── Folder / file index ───────────────────────────────────
+# One pass over the whole collection (only the two fields needed), cached for
+# INDEX_TTL_SECONDS so the sidebar stays fast. Call /folders?refresh=true to
+# rebuild it right after an ingestion run.
+INDEX_TTL_SECONDS = 600
+_index_cache = {"built_at": 0.0, "files": []}
+_index_lock = threading.Lock()
+
+def build_file_index():
+    seen = {}
+    offset = None
+    while True:
+        points, offset = qdrant.scroll(
+            collection_name=COLLECTION_NAME,
+            limit=1000,
+            offset=offset,
+            with_payload=["folder_path", "filename"],
+            with_vectors=False
+        )
+        for point in points:
+            fp = point.payload.get("folder_path", "")
+            fn = point.payload.get("filename", "")
+            if fp and fn and (fp, fn) not in seen:
+                seen[(fp, fn)] = {"filename": fn, "folder_path": fp}
+        if offset is None:
+            break
+    return sorted(seen.values(), key=lambda x: x["filename"])
+
+def get_file_index(refresh=False):
+    with _index_lock:
+        stale = time.time() - _index_cache["built_at"] > INDEX_TTL_SECONDS
+        if refresh or stale or not _index_cache["files"]:
+            _index_cache["files"] = build_file_index()
+            _index_cache["built_at"] = time.time()
+        return _index_cache["files"]
+
 @app.get("/folders")
-def get_folders():
-    results = qdrant.scroll(
-        collection_name=COLLECTION_NAME,
-        limit=1000,
-        with_payload=True
-    )
-    folders = sorted(set(
-        point.payload.get("folder_path", "")
-        for point in results[0]
-        if point.payload.get("folder_path")
-    ))
-    return {"folders": folders}
+def get_folders(refresh: bool = False, username: str = Depends(verify_password)):
+    files = get_file_index(refresh=refresh)
+    return {"folders": sorted({f["folder_path"] for f in files})}
 
 @app.get("/files")
-def get_files(folder_path: str = None):
-    results = qdrant.scroll(
-        collection_name=COLLECTION_NAME,
-        limit=10000,
-        with_payload=True
-    )
-
-    files = {}
-    for point in results[0]:
-        fp = point.payload.get("folder_path", "")
-        fn = point.payload.get("filename", "")
-
-        if folder_path and not fp.startswith(folder_path):
-            continue
-
-        if fn and fp:
-            key = f"{fp}/{fn}"
-            if key not in files:
-                files[key] = {
-                    "filename": fn,
-                    "folder_path": fp
-                }
-
-    return {"files": sorted(files.values(), key=lambda x: x["filename"])}
+def get_files(folder_path: str = None, username: str = Depends(verify_password)):
+    files = get_file_index()
+    if folder_path:
+        files = [f for f in files if in_folder(f["folder_path"], folder_path)]
+    return {"files": files}
 
 @app.post("/query")
 def query(request: QueryRequest, username: str = Depends(verify_password)):

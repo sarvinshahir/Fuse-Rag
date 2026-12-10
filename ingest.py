@@ -11,6 +11,7 @@ from dotenv import load_dotenv
 import uuid
 import openpyxl
 import io
+from urllib.parse import unquote
 
 from config import (
     ONEDRIVE_USER, ONEDRIVE_FOLDER, ONEDRIVE_PARENT,
@@ -76,31 +77,84 @@ def maybe_refresh_token(msal_app, token, token_time):
     return token, token_time
 
 # ── Delta sync ────────────────────────────────────────────
-def get_delta_changes(token, user_id, delta_token):
+def normalize_drive_path(raw_path):
+    """Turn a Graph path such as
+        /drive/root:/Documents/Fuse%20Power%20Management/Projects
+    into the format the full scan stores:
+        Fuse Power Management/Projects
+    Returns None when the item is outside ONEDRIVE_FOLDER."""
+    if not raw_path or "root:" not in raw_path:
+        return None
+    path = unquote(raw_path.split("root:", 1)[-1]).strip("/")
+    if ONEDRIVE_PARENT:
+        prefix = ONEDRIVE_PARENT.strip("/") + "/"
+        if not path.lower().startswith(prefix.lower()):
+            return None
+        path = path[len(prefix):]
+    folder = ONEDRIVE_FOLDER.strip("/")
+    if path.lower() == folder.lower() or path.lower().startswith(folder.lower() + "/"):
+        return folder + path[len(folder):]
+    return None
+
+def resolve_folder_path(token, user_id, item):
+    """Folder path of a delta item, or None if it is outside ONEDRIVE_FOLDER.
+    Delta responses do not always include the parent path, so look the item
+    up directly when it is missing."""
+    raw_path = item.get("parentReference", {}).get("path")
+    if not raw_path:
+        headers = {"Authorization": f"Bearer {token}"}
+        url = f"https://graph.microsoft.com/v1.0/users/{user_id}/drive/items/{item['id']}?$select=id,parentReference"
+        try:
+            looked_up = requests.get(url, headers=headers, timeout=30).json()
+            raw_path = looked_up.get("parentReference", {}).get("path")
+        except Exception as e:
+            print(f"  Could not look up path for {item.get('name')}: {e}")
+            return None
+    return normalize_drive_path(raw_path)
+
+def get_delta_changes(token, user_id, delta_token, resolve=True):
+    """Returns (changed files, deleted file ids, new delta token).
+    With resolve=True, only files inside ONEDRIVE_FOLDER are returned as changed,
+    and a previously ingested file that has moved out of it is returned as deleted.
+    Use resolve=False when only the new delta token is needed."""
     headers = {"Authorization": f"Bearer {token}"}
     url = f"https://graph.microsoft.com/v1.0/users/{user_id}/drive/root/delta?token={delta_token}"
 
-    changed = []
-    deleted = []
+    changed = {}      # file id -> file info (an item can appear more than once; last one wins)
+    deleted = set()
     new_delta_token = None
+    ingested = load_ingested() if resolve else set()
 
     print("Fetching changes since last sync...")
     while url:
         response = requests.get(url, headers=headers, timeout=30).json()
+        if "error" in response:
+            raise RuntimeError(f"Graph delta request failed: {response['error']}")
 
         for item in response.get("value", []):
-            if item.get("deleted"):
-                deleted.append(item["id"])
-            elif "file" in item:
+            # Graph can send the deleted marker as an empty object, so test for
+            # the key rather than its value.
+            if "deleted" in item:
+                deleted.add(item["id"])
+                changed.pop(item["id"], None)
+            elif "file" in item and resolve:
                 ext = item["name"].split(".")[-1].lower()
                 size = item.get("size", 0)
                 if ext in SUPPORTED_EXTENSIONS and size <= MAX_FILE_SIZE:
-                    changed.append({
+                    folder_path = resolve_folder_path(token, user_id, item)
+                    if folder_path is None:
+                        # Outside the Fuse folder. If it used to be inside, remove it.
+                        changed.pop(item["id"], None)
+                        if item["id"] in ingested:
+                            deleted.add(item["id"])
+                        continue
+                    deleted.discard(item["id"])
+                    changed[item["id"]] = {
                         "id": item["id"],
                         "name": item["name"],
-                        "folder_path": item.get("parentReference", {}).get("path", "").split("root:")[-1].strip("/"),
-                        "full_path": item.get("parentReference", {}).get("path", "").split("root:")[-1].strip("/") + "/" + item["name"]
-                    })
+                        "folder_path": folder_path,
+                        "full_path": folder_path + "/" + item["name"]
+                    }
 
         url = response.get("@odata.nextLink")
         if not url:
@@ -108,7 +162,7 @@ def get_delta_changes(token, user_id, delta_token):
             if "token=" in delta_link:
                 new_delta_token = delta_link.split("token=")[-1]
 
-    return changed, deleted, new_delta_token
+    return list(changed.values()), list(deleted), new_delta_token
 
 # ── OneDrive navigation ───────────────────────────────────
 def get_folder_id(token, folder_name, user_id, parent_id="root"):
@@ -201,7 +255,8 @@ def chunk_text(text):
 # ── Embedding ─────────────────────────────────────────────
 def embed_batch(texts):
     texts = [t[:MAX_CHUNK_CHARS] for t in texts]
-    for attempt in range(3):
+    max_attempts = 6
+    for attempt in range(max_attempts):
         try:
             response = openai_client.embeddings.create(
                 input=texts,
@@ -209,13 +264,21 @@ def embed_batch(texts):
             )
             return [r.embedding for r in response.data]
         except Exception as e:
-            if "rate_limit" in str(e).lower() or "429" in str(e):
-                wait = 2 ** attempt
-                print(f"  Rate limit hit, waiting {wait}s...")
+            message = str(e)
+            # Out of credits also arrives as a 429, but waiting will not fix it.
+            if "insufficient_quota" in message or "credit_balance_exhausted" in message:
+                raise RuntimeError(
+                    "OpenAI account is out of credits. Add credits at "
+                    "https://platform.openai.com/settings/organization/billing/ "
+                    "and run again. The script continues where it stopped."
+                ) from e
+            is_rate_limit = "rate_limit" in message.lower() or "429" in message
+            if is_rate_limit and attempt < max_attempts - 1:
+                wait = min(2 ** (attempt + 1), 60)   # 2, 4, 8, 16, 32 seconds
+                print(f"  Rate limit hit, waiting {wait}s... ({message[:120]})")
                 time.sleep(wait)
             else:
                 raise
-    raise Exception("Failed after 3 retries")
 
 # ── Qdrant setup ──────────────────────────────────────────
 def setup_collection():
@@ -262,9 +325,11 @@ def delete_file_vectors(file_id):
         print(f"  Could not delete vectors: {e}")
 
 # ── Process files ─────────────────────────────────────────
-def process_files(files, token, user_id, msal_app, token_time):
+def process_files(files, token, user_id, msal_app, token_time, force=False):
+    """force=True re-indexes files even if they were ingested before (used by
+    delta sync, where every file in the list is new or has changed)."""
     ingested = load_ingested()
-    to_process = [f for f in files if f["id"] not in ingested]
+    to_process = files if force else [f for f in files if f["id"] not in ingested]
     print(f"To process: {len(to_process)} files")
 
     for idx, file_info in enumerate(to_process):
@@ -274,7 +339,9 @@ def process_files(files, token, user_id, msal_app, token_time):
         text = extract_text(token, user_id, file_info)
         if not text.strip():
             print(f"  Skipping (no text extracted)")
-            mark_ingested(file_info["id"])
+            if file_info["id"] not in ingested:
+                mark_ingested(file_info["id"])
+                ingested.add(file_info["id"])
             continue
 
         chunks = chunk_text(text)
@@ -298,10 +365,17 @@ def process_files(files, token, user_id, msal_app, token_time):
                     }
                 ))
 
+        # Re-indexing an existing file: clear its old chunks first, so a file
+        # that got shorter does not leave stale chunks behind.
+        if file_info["id"] in ingested:
+            delete_file_vectors(file_info["id"])
+
         for i in range(0, len(points), UPSERT_BATCH):
             qdrant.upsert(collection_name=COLLECTION_NAME, points=points[i:i+UPSERT_BATCH])
 
-        mark_ingested(file_info["id"])
+        if file_info["id"] not in ingested:
+            mark_ingested(file_info["id"])
+            ingested.add(file_info["id"])
         print(f"  Uploaded {len(points)} chunks")
 
     return token, token_time
@@ -328,7 +402,7 @@ def ingest():
             delete_file_vectors(file_id)
 
         if changed:
-            token, token_time = process_files(changed, token, user_id, msal_app, token_time)
+            token, token_time = process_files(changed, token, user_id, msal_app, token_time, force=True)
 
         if new_delta_token:
             save_delta_token(new_delta_token)
@@ -357,7 +431,7 @@ def ingest():
         token, token_time = process_files(files, token, user_id, msal_app, token_time)
 
         print("Saving delta token...")
-        _, _, new_delta_token = get_delta_changes(token, user_id, "")
+        _, _, new_delta_token = get_delta_changes(token, user_id, "", resolve=False)
         if new_delta_token:
             save_delta_token(new_delta_token)
 
