@@ -438,7 +438,9 @@ def generate_answer(query_text, folder_path=None, selected_file=None, history=No
         folder = r.payload.get("folder_path", "")
         chunk_index = r.payload.get("chunk_index")
         file_id = r.payload.get("file_id")
-        file_key = f"{filename}_{chunk_text[:50]}"
+        # Every chunk now starts with its file name and page, so two different
+        # chunks can share their first words. Compare the whole text.
+        file_key = (filename, chunk_text)
 
         if file_key in seen_files:
             continue

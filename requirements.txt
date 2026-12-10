@@ -6,6 +6,8 @@ requests
 python-docx
 PyMuPDF
 openpyxl
+python-pptx
+xlrd
 fastapi==0.100.0
 uvicorn
 pydantic==1.10.21
