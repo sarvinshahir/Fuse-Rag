@@ -1,4 +1,5 @@
 import os
+import re
 import secrets
 import sqlite3
 import json
@@ -351,6 +352,67 @@ def fetch_all_file_chunks(filename, folder_path=None):
     results.sort(key=lambda r: r.payload.get("chunk_index") or 0)
     return results
 
+# ── "Where is it?" questions ──────────────────────────────
+# Search finds text inside documents. A question like "where is the BC Hydro RFP
+# folder" is about names, so for those the folder and file names are matched too.
+LOCATION_WORDS = (
+    "where", "path", "folder", "located", "location", "which file", "what file",
+    "find the file", "find the document", "directory", "saved", "stored",
+)
+PATH_STOPWORDS = {
+    "the", "and", "for", "with", "from", "that", "this", "what", "which", "where", "show", "give",
+    "find", "path", "folder", "folders", "file", "files", "document", "documents", "located",
+    "location", "relevant", "related", "project", "projects", "please", "can", "you", "tell",
+    "are", "our", "about", "have", "has", "saved", "stored", "directory", "all", "any", "into",
+}
+
+def is_location_question(question):
+    q = question.lower()
+    return any(word in q for word in LOCATION_WORDS)
+
+def find_matching_paths(question, folder_path=None, max_folders=6, max_files=12):
+    words = {w for w in re.findall(r"[a-z0-9]+", question.lower()) if len(w) >= 3 and w not in PATH_STOPWORDS}
+    if not words:
+        return ""
+    try:
+        files = get_file_index()
+    except Exception as e:
+        print(f"Path lookup skipped: {e}")
+        return ""
+
+    folders, matches = {}, []
+    for f in files:
+        if folder_path and not in_folder(f["folder_path"], folder_path):
+            continue
+        folder_lower, name_lower = f["folder_path"].lower(), f["filename"].lower()
+        folder_hits = sum(w in folder_lower for w in words)
+        name_hits = sum(w in name_lower for w in words)
+        total = sum(w in folder_lower or w in name_lower for w in words)
+        # A folder inherits its parents' words, so walk up and credit the
+        # shallowest folder that already has all the matching words.
+        if folder_hits >= 2:
+            parts = f["folder_path"].split("/")
+            for depth in range(1, len(parts) + 1):
+                candidate = "/".join(parts[:depth])
+                if sum(w in candidate.lower() for w in words) == folder_hits:
+                    folders[candidate] = folder_hits
+                    break
+        if total >= 2 and name_hits >= 1:
+            matches.append((total, name_hits, f))
+
+    if not folders and not matches:
+        return ""
+    lines = ["", "Folders and files whose names match the question:"]
+    top_folders = sorted(folders.items(), key=lambda kv: (-kv[1], kv[0].count("/"), kv[0].lower()))[:max_folders]
+    if top_folders:
+        lines.append("Folders:")
+        lines += [f"- {path}" for path, _ in top_folders]
+    matches.sort(key=lambda m: (-m[0], -m[1], len(m[2]["filename"])))
+    if matches:
+        lines.append("Files:")
+        lines += [f"- {m[2]['folder_path']}/{m[2]['filename']}" for m in matches[:max_files]]
+    return "\n".join(lines) + "\n"
+
 # ── Detect intent ─────────────────────────────────────────
 def is_search_query(message):
     response = openai_client.chat.completions.create(
@@ -447,7 +509,10 @@ def generate_answer(query_text, folder_path=None, selected_file=None, history=No
         seen_files.add(file_key)
 
         i += 1
-        context += f"\n[{i}] {chunk_text}\n"
+        # Tell the model where each source lives, so it can answer "where is..."
+        page = r.payload.get("page_start")
+        location = f"{folder}/{filename}" + (f", page/slide {page}" if page else "")
+        context += f"\n[{i}] Location: {location}\n{chunk_text}\n"
         sources.append({
             "index": i,
             "filename": filename,
@@ -485,12 +550,19 @@ Answer the question based on the context provided below.
 Extract and summarize any relevant information you find, even if it is partial.
 If the answer is not in the context, say you couldn't find it in the selected documents and suggest trying a different folder.
 Always cite which source number(s) you used.
+Each source starts with its Location: the folder path and file name, and the page or slide when known.
+When the user asks where something is, or asks for a path, folder or file, give the Location exactly as written.
+If a list of matching folders and files is provided, use it for those questions too.
 Respond in a natural, helpful tone."""
+
+    path_matches = ""
+    if not overview_mode and is_location_question(query_text):
+        path_matches = find_matching_paths(search_query, folder_path)
 
     messages.append({
         "role": "user",
         "content": f"""{prompt_instruction}
-
+{path_matches}
 Context:
 {context}
 
@@ -517,6 +589,14 @@ Answer:"""
 @app.on_event("startup")
 def startup():
     init_db()
+
+    def warm_file_index():
+        try:
+            get_file_index()
+            print(f"File index ready: {len(_index_cache['files'])} files")
+        except Exception as e:
+            print(f"Could not build the file index at startup: {e}")
+    threading.Thread(target=warm_file_index, daemon=True).start()
 
 # ── Endpoints ─────────────────────────────────────────────
 @app.get("/")
@@ -568,10 +648,11 @@ def debug_db(username: str = Depends(require_admin)):
     return info
 
 # ── Folder / file index ───────────────────────────────────
-# One pass over the whole collection (only the two fields needed), cached for
-# INDEX_TTL_SECONDS so the sidebar stays fast. Call /folders?refresh=true to
+# One pass over the whole collection (only the two fields needed). With a large
+# index this takes around a minute, so it is built in the background when the
+# app starts and then kept for INDEX_TTL_SECONDS. Open /folders?refresh=true to
 # rebuild it right after an ingestion run.
-INDEX_TTL_SECONDS = 600
+INDEX_TTL_SECONDS = 12 * 3600
 _index_cache = {"built_at": 0.0, "files": []}
 _index_lock = threading.Lock()
 
