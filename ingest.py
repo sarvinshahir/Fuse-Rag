@@ -65,10 +65,14 @@ def create_msal_app():
         authority=f"https://login.microsoftonline.com/{os.getenv('AZURE_TENANT_ID')}"
     )
 
-def get_access_token(msal_app):
+AUTH = {"app": None, "token": None}   # lets a download ask for a new token mid-run
+
+def get_access_token(msal_app, force=False):
+    """force=True asks Microsoft for a brand-new token. Without it, MSAL hands
+    back the token it already has, even when that one is about to expire."""
     accounts = msal_app.get_accounts()
     if accounts:
-        result = msal_app.acquire_token_silent(SCOPES, account=accounts[0])
+        result = msal_app.acquire_token_silent(SCOPES, account=accounts[0], force_refresh=force)
         if result and "access_token" in result:
             print("Token refreshed silently.")
             return result["access_token"]
@@ -76,11 +80,24 @@ def get_access_token(msal_app):
     return result["access_token"]
 
 def maybe_refresh_token(msal_app, token, token_time):
+    if AUTH["token"] and AUTH["token"] != token:          # a download already renewed it
+        token, token_time = AUTH["token"], time.time()
     if time.time() - token_time > TOKEN_REFRESH_INTERVAL:
         print("\nRefreshing token...")
-        new_token = get_access_token(msal_app)
-        return new_token, time.time()
+        token, token_time = get_access_token(msal_app, force=True), time.time()
+        AUTH["token"] = token
     return token, token_time
+
+def renew_token_now():
+    """Called when OneDrive rejects the token. Returns a new one, or None."""
+    if AUTH["app"] is None:
+        return None
+    try:
+        AUTH["token"] = get_access_token(AUTH["app"], force=True)
+        return AUTH["token"]
+    except Exception as e:
+        print(f"  Could not renew the sign-in: {e}")
+        return None
 
 # ── Delta sync ────────────────────────────────────────────
 def normalize_drive_path(raw_path):
@@ -217,20 +234,31 @@ def list_files_recursive(token, user_id, folder_id, current_path=""):
     return files, skipped
 
 # ── Text extraction ───────────────────────────────────────
+LAST_DOWNLOAD_PROBLEM = {"reason": "unknown"}
+
 def download_file(token, user_id, file_info):
     """Returns the file's bytes, or None if the download failed."""
-    headers = {"Authorization": f"Bearer {token}"}
+    headers = {"Authorization": f"Bearer {AUTH['token'] or token}"}
     url = f"https://graph.microsoft.com/v1.0/users/{user_id}/drive/items/{file_info['id']}/content"
+    renewed = False
 
-    for attempt in range(4):
+    for attempt in range(5):
         try:
             response = requests.get(url, headers=headers, timeout=900)
         except Exception:
-            print(f"  Connection error, retrying ({attempt+1}/4)...")
+            print(f"  Connection error, retrying ({attempt+1}/5)...")
             time.sleep(3 * (attempt + 1))
             continue
         if response.status_code == 200:
             return response.content
+        if response.status_code == 401 and not renewed:
+            # The sign-in token expired. Get a new one and try this file again.
+            print("  Sign-in expired, renewing...")
+            renewed = True
+            new_token = renew_token_now()
+            if new_token:
+                headers = {"Authorization": f"Bearer {new_token}"}
+                continue
         if response.status_code in (429, 500, 502, 503, 504):
             # Microsoft is busy or throttling us. Wait as long as it asks, then retry.
             wait = int(response.headers.get("Retry-After", 5 * (attempt + 1)))
@@ -238,7 +266,9 @@ def download_file(token, user_id, file_info):
             time.sleep(min(wait, 120))
             continue
         print(f"  Download refused (HTTP {response.status_code})")
+        LAST_DOWNLOAD_PROBLEM["reason"] = f"HTTP {response.status_code}"
         return None
+    LAST_DOWNLOAD_PROBLEM["reason"] = "no response after 5 attempts"
     return None
 
 # ── Chunk building (shared by every format) ───────────────
@@ -809,6 +839,7 @@ def process_files(files, token, user_id, msal_app, token_time, force=False, done
     to_process = files if force else [f for f in files if f["id"] not in ingested]
     print(f"To process: {len(to_process)} files")
     uploaded_total = 0
+    failures_in_a_row = 0
 
     def finished(file_id):
         if file_id not in ingested:
@@ -826,7 +857,15 @@ def process_files(files, token, user_id, msal_app, token_time, force=False, done
         if chunks is None:
             print("  Download failed. Not marked as done, so a later run can retry it.")
             FAILED_DOWNLOADS.append(file_info["full_path"])
+            failures_in_a_row += 1
+            if failures_in_a_row >= 10:
+                raise RuntimeError(
+                    f"10 downloads in a row failed ({LAST_DOWNLOAD_PROBLEM['reason']}). Stopping, because "
+                    f"something is wrong with the connection to OneDrive. Nothing is lost: run the same "
+                    f"command again to continue."
+                )
             continue
+        failures_in_a_row = 0
         if isinstance(chunks, str):
             chunks = chunk_text(chunks, file_info["name"])
         chunks = [c if isinstance(c, dict) else {"text": c} for c in chunks]
@@ -864,6 +903,9 @@ def process_files(files, token, user_id, msal_app, token_time, force=False, done
                 ))
             for i in range(0, len(points), UPSERT_BATCH):
                 qdrant.upsert(collection_name=COLLECTION_NAME, points=points[i:i+UPSERT_BATCH])
+            done_chunks = batch_start + len(batch)
+            if len(chunks) > 1000 and done_chunks % 1000 < BATCH_SIZE and done_chunks < len(chunks):
+                print(f"    ... {done_chunks} of {len(chunks)} chunks")
 
         finished(file_info["id"])
         uploaded_total += len(chunks)
@@ -912,6 +954,7 @@ def ingest(rescan=False, reingest_types=None):
     msal_app = create_msal_app()
     token = get_access_token(msal_app)
     token_time = time.time()
+    AUTH["app"], AUTH["token"] = msal_app, token
     user_id = ONEDRIVE_USER
 
     delta_token = load_delta_token()
@@ -979,7 +1022,12 @@ def ingest(rescan=False, reingest_types=None):
         print(f"\n{len(FAILED_DOWNLOADS)} files could not be downloaded:")
         for path in FAILED_DOWNLOADS:
             print(f"  - {path}")
-        print("Run  python ingest.py --rescan  to try them again.")
+        if reingest_types:
+            print("Run the same --reingest command again to finish them. It skips the files already done.")
+        else:
+            print("Run  python ingest.py --rescan  to try them again.")
+        print("\nIngestion finished, but NOT complete: see the list above.")
+        return
 
     print("\nIngestion complete.")
 
