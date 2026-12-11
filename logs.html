@@ -142,8 +142,16 @@ function esc(s) {
     .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 function parseJSON(v, fallback) {
-  if (Array.isArray(v) || (v && typeof v === 'object')) return v;
-  try { return JSON.parse(v); } catch (e) { return fallback; }
+  // Older records have nothing stored in these fields. Always hand back a list,
+  // so one old record cannot stop the whole page from drawing.
+  if (v == null || v === '') return fallback;
+  if (Array.isArray(v)) return v;
+  try {
+    const parsed = JSON.parse(v);
+    return Array.isArray(parsed) ? parsed : fallback;
+  } catch (e) {
+    return fallback;
+  }
 }
 
 async function load() {
