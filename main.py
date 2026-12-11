@@ -60,7 +60,7 @@ else:
 #   ADMIN_PASSWORD   password for the admin user. Until it is set, the admin
 #                    user can still chat with the shared password, but /admin,
 #                    /logs, /evaluate and /debug/db stay locked.
-USERNAMES = ["rob", "bryan", "shimei", "haowen", "sarvin"]
+USERNAMES = ["rob", "bryan", "shimei", "haowen", "sagar", "sarvin"]
 ADMIN_USER = "sarvin"
 SHARED_PASSWORD = os.getenv("UI_PASSWORD", "fuse2026")
 ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD")
