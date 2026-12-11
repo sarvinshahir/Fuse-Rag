@@ -593,7 +593,7 @@ def build_file_index():
                 seen[(fp, fn)] = {"filename": fn, "folder_path": fp}
         if offset is None:
             break
-    return sorted(seen.values(), key=lambda x: x["filename"])
+    return sorted(seen.values(), key=lambda x: (x["filename"].lower(), x["folder_path"].lower()))
 
 def get_file_index(refresh=False):
     with _index_lock:
@@ -606,7 +606,7 @@ def get_file_index(refresh=False):
 @app.get("/folders")
 def get_folders(refresh: bool = False, username: str = Depends(verify_password)):
     files = get_file_index(refresh=refresh)
-    return {"folders": sorted({f["folder_path"] for f in files})}
+    return {"folders": sorted({f["folder_path"] for f in files}, key=str.lower)}
 
 @app.get("/files")
 def get_files(folder_path: str = None, username: str = Depends(verify_password)):

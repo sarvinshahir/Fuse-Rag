@@ -531,7 +531,8 @@ function buildOptions(level, items, onSelect) {
   placeholder.textContent = level === 'l1' ? 'All Fuse Power Management' : '— All in this folder —';
   placeholder.onclick = () => onSelect(null);
   container.appendChild(placeholder);
-  items.sort().forEach(item => {
+  // Alphabetical regardless of capital letters, and "BYD 2" before "BYD 10".
+  items.sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base', numeric: true })).forEach(item => {
     const div = document.createElement('div');
     div.className = 'select-option';
     div.textContent = item;
